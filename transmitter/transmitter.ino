@@ -204,8 +204,8 @@ void runCorridorMonitorLoop() {
         if (stillPresent && (!isLoitering || (nowMs - lastLoiterSentMs) >= LOITER_RESEND_INTERVAL_MS)) {
           isLoitering = true;
           Serial.println("[LOITER] 人員停留在走廊超過 5 秒未離開，發送 LOITER_ALERT！");
-          // 連發 2 次確保無線環境穩定送達
-          sendAuraPackets(LOITER_ALERT, 2);
+          // 連發 3 次（跨度 60ms）確保配合接收端射頻間歇省電視窗 100% 命中送達
+          sendAuraPackets(LOITER_ALERT, ALERT_BURST_COUNT);
 
           nowMs            = getNonZeroMillis();
           lastLoiterSentMs = nowMs;

@@ -64,8 +64,8 @@ volatile AuraPacket rxQueue[RX_QUEUE_SIZE];
 volatile uint8_t    rxHead = 0;
 volatile uint8_t    rxTail = 0;
 
-// 狀態機追蹤變數
-LedState currentState        = STATE_STANDBY_GREEN;
+// 狀態機追蹤變數（開機預設為失聯／等待連線黃燈恆亮，收到首筆封包即轉綠燈呼吸）
+LedState currentState        = STATE_OFFLINE_AMBER;
 uint32_t lastValidPacketMs   = 0;
 uint32_t motionAlertStartMs  = 0;
 uint32_t loiterAnimStartMs   = 0;
@@ -75,6 +75,8 @@ uint32_t lastLoiterLogMs     = 0;
 uint32_t lastHeartbeatLogMs  = 0;
 uint32_t lastMacPrintMs      = 0;
 uint8_t  macPrintCount       = 0;
+int16_t  lastRedDuty         = -1;
+int16_t  lastGreenDuty       = -1;
 
 String receiverMacStr = "";
 
@@ -103,10 +105,16 @@ void onDataRecv(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, in
   portEXIT_CRITICAL(&rxMux);
 }
 
-// 寫入共陰極紅綠雙色 LED 之 PWM 佔空比 (0 ~ 255)
+// 寫入共陰極紅綠雙色 LED 之 PWM 佔空比 (僅在數值變動時寫入硬體暫存器以降低匯流排功耗)
 void setLedPwm(uint8_t redDuty, uint8_t greenDuty) {
-  ledcWrite(LED_RED_PIN, redDuty);
-  ledcWrite(LED_GREEN_PIN, greenDuty);
+  if (static_cast<int16_t>(redDuty) != lastRedDuty) {
+    ledcWrite(LED_RED_PIN, redDuty);
+    lastRedDuty = static_cast<int16_t>(redDuty);
+  }
+  if (static_cast<int16_t>(greenDuty) != lastGreenDuty) {
+    ledcWrite(LED_GREEN_PIN, greenDuty);
+    lastGreenDuty = static_cast<int16_t>(greenDuty);
+  }
 }
 
 // 計算伽瑪校正後的平滑呼吸亮度（供綠燈待機慢呼吸使用）
@@ -277,13 +285,16 @@ void renderLedOutput(uint32_t nowMs) {
 }
 
 void setup() {
-  Serial.begin(115200);
-  delay(1500); // 等待 USB CDC 序列埠就緒以確保開機 MAC 完整印出
+  // 降溫關鍵 1：將 RISC-V CPU 時脈由 160MHz 降至 Wi-Fi 最低穩定頻率 80MHz
+  setCpuFrequencyMhz(80);
 
-  // 初始化雙色 LED PWM 通道
+  Serial.begin(115200);
+  delay(1200); // 等待 USB CDC 序列埠就緒以確保開機資訊完整印出
+
+  // 初始化雙色 LED PWM 通道，開機預設先點亮黃燈恆亮（等待偵測端連線）
   ledcAttach(LED_RED_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
   ledcAttach(LED_GREEN_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
-  setLedPwm(0, 0);
+  setLedPwm(OFFLINE_AMBER_RED_DUTY, OFFLINE_AMBER_GREEN_DUTY);
 
   // 初始化 Wi-Fi Station 模式並固定通訊頻道
   WiFi.mode(WIFI_STA);
@@ -293,9 +304,10 @@ void setup() {
   receiverMacStr = WiFi.macAddress();
   Serial.println();
   Serial.println("========================================");
-  Serial.println("AuraPing Desk Receiver 已啟動");
+  Serial.println("AuraPing Desk Receiver 已啟動（低溫省電版）");
   Serial.print("Receiver MAC Address: ");
   Serial.println(receiverMacStr);
+  Serial.printf("CPU Frequency: %lu MHz\n", static_cast<unsigned long>(getCpuFrequencyMhz()));
   Serial.println("========================================");
 
   // 啟動 ESP-NOW
@@ -306,26 +318,52 @@ void setup() {
   }
   esp_now_register_recv_cb(onDataRecv);
 
-  // 啟動 ESP-NOW 後設定適中穿牆發射功率 (15 dBm) 並保留數據機省電防過熱設定
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  // 降溫關鍵 2：接收端僅需收訊與回短 ACK，降回 8.5dBm 並開啟無連線 ESP-NOW 間歇休眠
+  // 每 100ms 喚醒監聽 55ms、關閉射頻休息 45ms（偵測端 3 連發跨度 60ms 保證命中不漏接）
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+  esp_err_t intvErr = esp_wifi_connectionless_module_set_wake_interval(100);
+  esp_err_t winErr  = esp_now_set_wake_window(55);
+  Serial.printf("[PM] 無連線射頻間歇省電設定: interval=%d, window=%d\n", intvErr, winErr);
 
   uint32_t bootNowMs = millis();
   lastValidPacketMs  = bootNowMs;
   lastMacPrintMs     = bootNowMs;
-  currentState       = STATE_STANDBY_GREEN;
+  currentState       = STATE_OFFLINE_AMBER;
 }
 
 void loop() {
   uint32_t nowMs = millis();
 
-  // 若序列埠收到任意輸入字元，立即回傳 Receiver MAC Address 方便配對查詢
+  // 序列埠互動指令：支援免等 35 分鐘即時測試四種燈效與真實無線恢復，其他字元回傳 MAC
   if (Serial.available() > 0) {
+    char cmd = static_cast<char>(Serial.read());
     while (Serial.available() > 0) {
-      Serial.read();
+      char extra = static_cast<char>(Serial.read());
+      if (cmd == '\r' || cmd == '\n') {
+        cmd = extra;
+      }
     }
-    Serial.print("Receiver MAC Address: ");
-    Serial.println(receiverMacStr);
+    if (cmd == '1') {
+      currentState      = STATE_STANDBY_GREEN;
+      lastValidPacketMs = nowMs;
+      Serial.println("[TEST] 手動切換至狀態 1：綠燈柔和慢呼吸（正常待機）");
+    } else if (cmd == '2') {
+      currentState       = STATE_MOTION_RED;
+      motionAlertStartMs = nowMs;
+      Serial.println("[TEST] 手動切換至狀態 2：急促紅燈快閃（10 秒後自動回綠燈）");
+    } else if (cmd == '3') {
+      currentState        = STATE_LOITER_CYCLE;
+      loiterAnimStartMs   = nowMs;
+      loiterLastRefreshMs = nowMs;
+      Serial.println("[TEST] 手動切換至狀態 3：紅->黃->綠連續變色循環（7 秒後自動回綠燈）");
+    } else if (cmd == '4') {
+      currentState = STATE_OFFLINE_AMBER;
+      Serial.println("[TEST] 手動切換至狀態 4：失聯黃燈恆亮（一收到偵測端真實封包即自動恢復！）");
+    } else {
+      Serial.print("Receiver MAC Address: ");
+      Serial.println(receiverMacStr);
+    }
   }
 
   // 開機前 30 秒每 2 秒自動印出一次 MAC Address，確保自動燒錄配對流程穩定讀取
@@ -340,4 +378,7 @@ void loop() {
   processIncomingPackets(nowMs);
   updateStateTimeouts(nowMs);
   renderLedOutput(nowMs);
+
+  // 降溫關鍵 3：以 50Hz 更新燈效並讓出 CPU 進入 FreeRTOS Idle 休眠，消除無硬體 FPU 之 100% 浮點空轉發熱
+  delay(20);
 }
