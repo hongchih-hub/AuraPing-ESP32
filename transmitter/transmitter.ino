@@ -5,63 +5,79 @@
 
 // ============================================================================
 // AuraPing - 走廊偵測端 (Corridor Transmitter)
-// 開發板：ESP32-C3 SuperMini (3 節 AA 電池 4.5V 接 5V 與 GND，啟用 CDCOnBoot=cdc)
-// 硬體接線：
-//   AM312 PIR VCC -> 3V3
-//   AM312 PIR GND -> GND
-//   AM312 PIR OUT -> GPIO 3
+// 開發板：ESP32-C3 SuperMini (3 節 AA 電池 4.5V 接 5V 與 GND，FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc)
+// 硬體接線（T 字型背靠背雙 AM312 方向判別，中間有不透光隔板，請勿更動腳位）：
+//   兩顆 AM312 電源共用：VCC -> 3V3、GND -> GND
+//   外側感測器 A (朝走廊外側，抓來客)     OUT -> GPIO 2
+//   內側感測器 C (朝辦公室門口，抓離開停留) OUT -> GPIO 3
 // ============================================================================
 
-// 硬體腳位定義（請勿更動）
-constexpr uint8_t PIR_PIN = 3;
+// 硬體腳位定義（請嚴格遵守，勿更改腳位）
+constexpr uint8_t SENSOR_A_PIN = 2; // 外側感測器 A（朝走廊外側）
+constexpr uint8_t SENSOR_C_PIN = 3; // 內側感測器 C（朝辦公室門口）
 
-// 接收端真實 MAC Address（已由本機自動擷取並寫入：C8:DA:29:BF:78:B0）
+// 接收端真實 MAC Address（由本機自動燒錄流程讀取接收端後自動寫入）
 uint8_t receiverMacAddress[] = {0xC8, 0xDA, 0x29, 0xBF, 0x78, 0xB0};
 
-// 時間與重試參數定義
-constexpr uint64_t HEARTBEAT_INTERVAL_SEC = 900ULL;                     // 15 分鐘定時喚醒報平安
-constexpr uint64_t HEARTBEAT_INTERVAL_US  = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
-constexpr uint8_t  PACKET_BURST_COUNT     = 3;                          // 每次喚醒連發 3 次封包確保送達
-constexpr uint32_t TX_TIMEOUT_MS          = 100UL;                      // 單次 ESP-NOW 發送等待上限
-constexpr uint32_t BURST_GAP_MS           = 25UL;                       // 連發間隔
-constexpr uint32_t PIR_POLL_INTERVAL_MS   = 50UL;                       // 等待 GPIO 3 回落 LOW 之輪詢間隔
+// 深度休眠與時間判別參數定義
+constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 900ULL;                     // 15 分鐘 (900 秒) 定時喚醒
+constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
+constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 2500UL;                     // A -> C 進入判定最大時間差：2500 ms
+constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 4000UL;                     // C 先觸發（外出）至少維持清醒監看：4 秒
+constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 5000UL;                     // 進入後超過 5 秒仍未離開即啟動停留警示
+constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 4000UL;                     // 停留期間每隔 4 秒補發一次 LOITER_ALERT
+constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
+constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 6000UL;                     // 連續 6 秒雙感測器皆 LOW 且無新觸發才休眠
+constexpr uint8_t  ALERT_BURST_COUNT         = 3;                          // MOTION_ALERT 與 HEARTBEAT_PING 連發 3 次
+constexpr uint32_t BURST_INTERVAL_MS         = 30UL;                       // 連發間隔：30 ms
+constexpr uint32_t TX_WAIT_TIMEOUT_MS        = 80UL;                       // 單筆 ESP-NOW 發送回呼等待上限
+constexpr uint32_t POLL_INTERVAL_MS          = 5UL;                        // 邊緣偵測取樣間隔
 
-// 協定封包定義（必須與 receiver.ino 完全一致）
-constexpr uint32_t AURA_PACKET_MAGIC = 0x41555241UL; // "AURA"
-constexpr uint8_t  ESPNOW_CHANNEL    = 1;
+// ESP-NOW 固定頻道（須與 receiver.ino 一致）
+constexpr uint8_t ESPNOW_CHANNEL = 1;
 
-typedef enum : uint8_t {
-  PKT_MOTION_ALERT   = 1,
-  PKT_HEARTBEAT_PING = 2
-} PacketType;
+// 通訊封包定義（須與 receiver.ino 完全一致）
+enum MessageType : uint8_t {
+  MOTION_ALERT   = 1, // 有人走進辦公室，觸發急促紅燈
+  HEARTBEAT_PING = 2, // 15 分鐘定時報平安心跳
+  LOITER_ALERT   = 3  // 人員停留在走廊不走，觸發紅綠黃變色循環
+};
 
-typedef struct __attribute__((packed)) {
-  uint32_t magic;
-  uint8_t  type;
-  uint32_t seq;
-} AuraPacket;
+struct __attribute__((packed)) AuraPacket {
+  uint8_t  msgType;
+  uint32_t bootCount;
+};
 
-// 跨深度休眠保留之封包序號
-RTC_DATA_ATTR uint32_t packetSeq = 0;
+// 跨深度休眠保留之喚醒計數器
+RTC_DATA_ATTR uint32_t bootCount = 0;
 
-volatile bool txDone = false;
+volatile bool txCallbackDone = false;
 
-// ESP-NOW 發送完成回呼函式（Arduino-ESP32 3.x / 4.x API 簽章）
+// ESP-NOW 發送完成回呼函式（Arduino-ESP32 3.x / 4.x API）
 void onDataSent(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
   (void)tx_info;
   (void)status;
-  txDone = true;
+  txCallbackDone = true;
 }
 
-// 連發 3 次 ESP-NOW 封包並等待每筆送出完成
-void sendBurstPackets(PacketType type) {
+// 取得保證非零的毫秒時間戳（避免與代表未設定的 0 混淆）
+uint32_t getNonZeroMillis() {
+  uint32_t now = millis();
+  return (now == 0UL) ? 1UL : now;
+}
+
+// 短暫開啟射頻發送指定次數之 AuraPacket，發送後立即關閉 Wi-Fi 節省電池電力
+void sendAuraPackets(MessageType msgType, uint8_t repeatCount) {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, true);
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
   if (esp_now_init() != ESP_OK) {
+    WiFi.mode(WIFI_OFF);
     return;
   }
+  // 初始化 ESP-NOW 後將發射功率設為最大 (19.5 dBm)，強化走廊穿牆訊號穩定度
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   esp_now_register_send_cb(onDataSent);
 
   esp_now_peer_info_t peerInfo = {};
@@ -70,70 +86,199 @@ void sendBurstPackets(PacketType type) {
   peerInfo.encrypt = false;
   if (esp_now_add_peer(&peerInfo) != ESP_OK) {
     esp_now_deinit();
+    WiFi.mode(WIFI_OFF);
     return;
   }
 
-  packetSeq++;
   AuraPacket pkt;
-  pkt.magic = AURA_PACKET_MAGIC;
-  pkt.type  = static_cast<uint8_t>(type);
-  pkt.seq   = packetSeq;
+  pkt.msgType   = static_cast<uint8_t>(msgType);
+  pkt.bootCount = bootCount;
 
-  for (uint8_t i = 0; i < PACKET_BURST_COUNT; i++) {
-    txDone = false;
-    esp_err_t err = esp_now_send(receiverMacAddress, reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
+  for (uint8_t i = 0; i < repeatCount; i++) {
+    txCallbackDone = false;
+    esp_err_t err  = esp_now_send(receiverMacAddress, reinterpret_cast<const uint8_t *>(&pkt), sizeof(pkt));
     if (err == ESP_OK) {
-      uint32_t startMs = millis();
-      while (!txDone && (millis() - startMs) < TX_TIMEOUT_MS) {
-        delay(2);
+      uint32_t waitStart = millis();
+      while (!txCallbackDone && (millis() - waitStart) < TX_WAIT_TIMEOUT_MS) {
+        delay(1);
       }
     }
-    if (i + 1 < PACKET_BURST_COUNT) {
-      delay(BURST_GAP_MS);
+    if (i + 1 < repeatCount) {
+      delay(BURST_INTERVAL_MS);
     }
   }
 
-  // 發送完畢立即關閉無線射頻模組，極致省電且零發熱
   esp_now_deinit();
   esp_wifi_stop();
   WiFi.mode(WIFI_OFF);
 }
 
-// 進入極致省電深度休眠（支援 GPIO 3 高電位喚醒與 15 分鐘定時喚醒）
-void enterDeepSleep() {
-  // 必須等 AM312 輸出腳 GPIO 3 變回 LOW 才能休眠，避免高電位準位觸發立即重複喚醒
-  while (digitalRead(PIR_PIN) == HIGH) {
-    delay(PIR_POLL_INTERVAL_MS);
-  }
-
+// 設定雙 GPIO (GPIO 2 與 GPIO 3) 高電位喚醒與 15 分鐘定時喚醒，並進入深度休眠
+void enterCorridorDeepSleep() {
+  const uint64_t wakeupPinMask = (1ULL << SENSOR_A_PIN) | (1ULL << SENSOR_C_PIN);
   esp_sleep_enable_timer_wakeup(HEARTBEAT_INTERVAL_US);
-  esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << PIR_PIN, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(wakeupPinMask, ESP_GPIO_WAKEUP_GPIO_HIGH);
+  Serial.println("[SLEEP] 走廊已淨空，進入 Deep Sleep 深度休眠。");
+  Serial.flush();
   esp_deep_sleep_start();
+}
+
+// GPIO 喚醒後執行之高頻進出方向判別與停留偵測狀態機
+void runCorridorMonitorLoop() {
+  uint32_t sessionStartMs   = getNonZeroMillis();
+  uint32_t quietStartMs     = sessionStartMs;
+  uint32_t outgoingWatchMs  = 0;
+
+  // 以 LOW 作為初始前態，確保喚醒當下已處於 HIGH 的感測器能被正確捕捉為第一個上升緣
+  int      prevA            = LOW;
+  int      prevC            = LOW;
+  uint32_t t_A              = 0; // 外側感測器 A 最新上升緣時間戳（0 代表尚未觸發或已重設）
+  uint32_t t_C              = 0; // 內側感測器 C 最新上升緣時間戳
+
+  bool     entryConfirmed   = false;
+  bool     isLoitering      = false;
+  uint32_t entryConfirmedMs = 0;
+  uint32_t lastLoiterSentMs = 0;
+  uint32_t lastRisingEdgeMs = 0;
+
+  while (true) {
+    uint32_t nowMs = getNonZeroMillis();
+    int      currA = digitalRead(SENSOR_A_PIN);
+    int      currC = digitalRead(SENSOR_C_PIN);
+
+    bool risingA = (prevA == LOW && currA == HIGH);
+    bool risingC = (prevC == LOW && currC == HIGH);
+    prevA        = currA;
+    prevC        = currC;
+
+    if (risingA) {
+      t_A              = nowMs;
+      lastRisingEdgeMs = nowMs;
+      Serial.printf("[EDGE] 外側感測器 A (GPIO 2) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_A));
+    }
+
+    if (risingC) {
+      t_C              = nowMs;
+      lastRisingEdgeMs = nowMs;
+      Serial.printf("[EDGE] 內側感測器 C (GPIO 3) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_C));
+
+      // 進入事件判定：檢查距離最近一次 A 上升緣的時間差 0 < dt <= 2500 ms
+      if (!isLoitering && t_A != 0UL && t_C > t_A && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
+        uint32_t dt = t_C - t_A;
+        Serial.printf("[ENTRY] 偵測到進入方向 A -> C (dt=%lu ms)！連發 3 次 MOTION_ALERT\n",
+                      static_cast<unsigned long>(dt));
+        sendAuraPackets(MOTION_ALERT, ALERT_BURST_COUNT);
+
+        // 重設 t_A = 0 並啟動／刷新停留監測計時
+        t_A              = 0UL;
+        entryConfirmed   = true;
+        entryConfirmedMs = getNonZeroMillis();
+        sessionStartMs   = entryConfirmedMs; // 單次進入事件最長持續監測 60 秒起算點
+
+        // 發送封包耗時約 100ms，更新當下腳位狀態與安靜計時起點
+        nowMs        = entryConfirmedMs;
+        currA        = digitalRead(SENSOR_A_PIN);
+        currC        = digitalRead(SENSOR_C_PIN);
+        prevA        = currA;
+        prevC        = currC;
+        quietStartMs = nowMs;
+      } else if (!entryConfirmed && t_A == 0UL) {
+        // 外出方向（GPIO 3 先觸發）：不發送警報，但維持清醒至少監看 4 秒以防緊跟在後的來客漏接
+        outgoingWatchMs = nowMs;
+        Serial.println("[EXIT] 內側 C 先觸發（外出方向），不發警報，維持清醒監看後續交錯來客...");
+      }
+    }
+
+    // 只要任一感測器為 HIGH 或剛出現新觸發，即重設「連續 6 秒安靜」計時器
+    if (currA == HIGH || currC == HIGH || risingA || risingC) {
+      quietStartMs = nowMs;
+    }
+
+    // 停留持續警示迴圈：確認進入滿 5 秒後，若感測器仍維持 HIGH 或持續出現新上升緣，每 4 秒發送 LOITER_ALERT
+    if (entryConfirmed) {
+      uint32_t sinceEntryMs = nowMs - entryConfirmedMs;
+      if (sinceEntryMs >= LOITER_TRIGGER_DELAY_MS) {
+        bool stillPresent = (currA == HIGH) || (currC == HIGH) ||
+                            (lastRisingEdgeMs > lastLoiterSentMs &&
+                             lastRisingEdgeMs >= (entryConfirmedMs + LOITER_TRIGGER_DELAY_MS));
+        if (stillPresent && (!isLoitering || (nowMs - lastLoiterSentMs) >= LOITER_RESEND_INTERVAL_MS)) {
+          isLoitering = true;
+          Serial.println("[LOITER] 人員停留在走廊超過 5 秒未離開，發送 LOITER_ALERT！");
+          // 連發 2 次確保無線環境穩定送達
+          sendAuraPackets(LOITER_ALERT, 2);
+
+          nowMs            = getNonZeroMillis();
+          lastLoiterSentMs = nowMs;
+          currA            = digitalRead(SENSOR_A_PIN);
+          currC            = digitalRead(SENSOR_C_PIN);
+          prevA            = currA;
+          prevC            = currC;
+          if (currA == HIGH || currC == HIGH) {
+            quietStartMs = nowMs;
+          }
+        }
+      }
+    }
+
+    // 防卡死保護：單次事件最長持續監測 60 秒即強制結束監測進入休眠
+    if ((nowMs - sessionStartMs) >= MAX_EVENT_MONITOR_MS) {
+      Serial.println("[TIMEOUT] 已達單次事件 60 秒最長監測上限，準備進入深度休眠防卡死。");
+      break;
+    }
+
+    // 外出交錯保護：若 C 先觸發，至少維持清醒監看滿 4 秒才允許休眠判定
+    bool outgoingWatchSatisfied = (outgoingWatchMs == 0UL) ||
+                                  ((nowMs - outgoingWatchMs) >= OUTGOING_MIN_WATCH_MS);
+
+    // 休眠條件：連續 6 秒 GPIO 2 與 GPIO 3 皆無新觸發且保持 LOW
+    if (outgoingWatchSatisfied &&
+        currA == LOW && currC == LOW &&
+        (nowMs - quietStartMs) >= QUIET_BEFORE_SLEEP_MS) {
+      break;
+    }
+
+    delay(POLL_INTERVAL_MS);
+  }
 }
 
 void setup() {
   Serial.begin(115200);
-  pinMode(PIR_PIN, INPUT_PULLDOWN);
+  pinMode(SENSOR_A_PIN, INPUT_PULLDOWN);
+  pinMode(SENSOR_C_PIN, INPUT_PULLDOWN);
 
-  esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
+  bootCount++;
+  uint32_t wakeupCauses = esp_sleep_get_wakeup_causes();
 
-  if (wakeupCause == ESP_SLEEP_WAKEUP_GPIO) {
-    // 有人經過：連發 3 次 MOTION_ALERT 封包
-    Serial.println("[TX] GPIO 3 喚醒：發送 MOTION_ALERT (3x)");
-    sendBurstPackets(PKT_MOTION_ALERT);
-  } else if (wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
-    // 15 分鐘定時器喚醒：連發 3 次 HEARTBEAT_PING 報平安封包
-    Serial.println("[TX] 15 分鐘定時喚醒：發送 HEARTBEAT_PING (3x)");
-    sendBurstPackets(PKT_HEARTBEAT_PING);
+  if ((wakeupCauses & (1UL << ESP_SLEEP_WAKEUP_GPIO)) != 0UL) {
+    // 外部感測器高電位喚醒：進入邊緣觸發方向判別與停留偵測狀態機
+    Serial.printf("[WAKE] GPIO 喚醒 (bootCount=%lu)，啟動雙感測器方向與停留判別...\n",
+                  static_cast<unsigned long>(bootCount));
+    runCorridorMonitorLoop();
+  } else if ((wakeupCauses & (1UL << ESP_SLEEP_WAKEUP_TIMER)) != 0UL) {
+    // 15 分鐘定時器喚醒：若當下剛好有人觸發感測器則轉入監測，否則連發 3 次心跳後立刻睡回
+    if (digitalRead(SENSOR_A_PIN) == HIGH || digitalRead(SENSOR_C_PIN) == HIGH) {
+      runCorridorMonitorLoop();
+    } else {
+      Serial.printf("[WAKE] 15 分鐘定時喚醒 (bootCount=%lu)，連發 3 次 HEARTBEAT_PING 報平安。\n",
+                    static_cast<unsigned long>(bootCount));
+      sendAuraPackets(HEARTBEAT_PING, ALERT_BURST_COUNT);
+    }
   } else {
-    // 首次上電或手動 Reset：連發 3 次 HEARTBEAT_PING 建立初始連線
-    Serial.println("[TX] 首次開機：發送 HEARTBEAT_PING (3x)");
-    sendBurstPackets(PKT_HEARTBEAT_PING);
+    // 首次上電或手動 Reset：連發 3 次 HEARTBEAT_PING 測試連線，若感測器為高電位則等待穩定回落
+    Serial.printf("[BOOT] 首次上電啟動 (bootCount=%lu)，連發 3 次 HEARTBEAT_PING 建立初始連線。\n",
+                  static_cast<unsigned long>(bootCount));
+    sendAuraPackets(HEARTBEAT_PING, ALERT_BURST_COUNT);
+
+    uint32_t settleStart = millis();
+    while ((digitalRead(SENSOR_A_PIN) == HIGH || digitalRead(SENSOR_C_PIN) == HIGH) &&
+           (millis() - settleStart) < 5000UL) {
+      delay(20);
+    }
   }
 
-  enterDeepSleep();
+  enterCorridorDeepSleep();
 }
 
 void loop() {
-  // 深度休眠不會執行到此處
+  // 系統全程運作於 setup() 並進入 Deep Sleep，不會執行至此
 }

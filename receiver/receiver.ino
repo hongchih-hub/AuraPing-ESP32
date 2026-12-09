@@ -5,78 +5,80 @@
 
 // ============================================================================
 // AuraPing - 辦公桌接收端 (Desk Receiver)
-// 開發板：ESP32-C3 SuperMini (USB Type-C 5V 供電，啟用 CDCOnBoot=cdc)
-// 硬體接線：
-//   共陰極紅綠雙色 LED 長腳 (陰極 GND) -> GND
-//   紅光腳 (R) 串聯 220Ω 電阻         -> GPIO 5
-//   綠光腳 (G) 串聯 220Ω 電阻         -> GPIO 4
+// 開發板：ESP32-C3 SuperMini (5V Type-C 插電供電，FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc)
+// 硬體接線（請勿更動）：
+//   5mm 共陰極紅綠雙色 LED 長腳 (共陰極) -> GND
+//   紅光腳 (R) 串聯 220Ω 限流電阻        -> GPIO 5
+//   綠光腳 (G) 串聯 220Ω 限流電阻        -> GPIO 4
 // ============================================================================
 
-// 啟用訪客離開防二次誤觸冷卻（3 分鐘內不重複觸發紅燈警告）
-#define ENABLE_EXIT_COOLDOWN true
-
-// 硬體腳位定義（請勿更動）
+// 硬體腳位定義（請嚴格遵守，勿更改腳位）
 constexpr uint8_t LED_RED_PIN   = 5;
 constexpr uint8_t LED_GREEN_PIN = 4;
 
-// PWM 設定
-constexpr uint32_t PWM_FREQ_HZ   = 5000;
-constexpr uint8_t  PWM_RES_BITS  = 8;
-constexpr uint8_t  PWM_MAX_DUTY  = 255;
+// PWM 參數設定
+constexpr uint32_t PWM_FREQ_HZ  = 5000;
+constexpr uint8_t  PWM_RES_BITS = 8;
 
 // 時間常數定義（毫秒）
-constexpr uint32_t ALERT_DURATION_MS     = 15UL * 1000UL;       // 紅燈動態警告：15 秒
-constexpr uint32_t EXIT_COOLDOWN_MS      = 3UL * 60UL * 1000UL; // 防誤觸冷卻：3 分鐘
-constexpr uint32_t OFFLINE_TIMEOUT_MS    = 35UL * 60UL * 1000UL;// 失聯警示門檻：35 分鐘
-constexpr uint32_t DEDUP_WINDOW_MS       = 2000UL;              // 同序號連發去重窗口：2 秒
+constexpr uint32_t MOTION_ALERT_DURATION_MS = 10UL * 1000UL;       // 急促紅燈快閃持續時間：10 秒
+constexpr uint32_t LOITER_HOLD_DURATION_MS  = 7UL * 1000UL;        // 收到停留封包維持變色時間：7 秒
+constexpr uint32_t OFFLINE_TIMEOUT_MS       = 35UL * 60UL * 1000UL;// 失聯／沒電警示門檻：35 分鐘 (2,100,000 ms)
 
-// 呼吸燈週期（毫秒）
-constexpr uint32_t STANDBY_CYCLE_MS      = 3000UL; // 綠燈慢呼吸：3.0 秒
-constexpr uint32_t ALERT_CYCLE_MS        = 800UL;  // 紅燈急促呼吸：0.8 秒
-constexpr uint32_t OFFLINE_CYCLE_MS      = 3500UL; // 琥珀黃燈微弱慢呼吸：3.5 秒
+// 燈效週期參數（毫秒）
+constexpr uint32_t STANDBY_BREATH_CYCLE_MS  = 3000UL; // 綠燈柔和慢呼吸週期：3.0 秒
+constexpr uint32_t MOTION_FLASH_PERIOD_MS   = 250UL;  // 急促紅燈快閃週期：0.25 秒 (4Hz 高頻閃爍)
+constexpr uint32_t LOITER_COLOR_CYCLE_MS    = 1500UL; // 紅->黃->綠->黃->紅 變色循環週期：1.5 秒
 
-// 協定封包定義（必須與 transmitter.ino 完全一致）
-constexpr uint32_t AURA_PACKET_MAGIC = 0x41555241UL; // "AURA"
-constexpr uint8_t  ESPNOW_CHANNEL    = 1;
+// 黃燈恆亮混色比例（琥珀黃固定輸出，恆亮不閃）
+constexpr uint8_t OFFLINE_AMBER_RED_DUTY   = 255;
+constexpr uint8_t OFFLINE_AMBER_GREEN_DUTY = 180;
 
-typedef enum : uint8_t {
-  PKT_MOTION_ALERT   = 1,
-  PKT_HEARTBEAT_PING = 2
-} PacketType;
+// ESP-NOW 固定頻道（須與 transmitter.ino 一致）
+constexpr uint8_t ESPNOW_CHANNEL = 1;
 
-typedef struct __attribute__((packed)) {
-  uint32_t magic;
-  uint8_t  type;
-  uint32_t seq;
-} AuraPacket;
+// 通訊封包定義（須與 transmitter.ino 完全一致）
+enum MessageType : uint8_t {
+  MOTION_ALERT   = 1, // 有人走進辦公室，觸發急促紅燈
+  HEARTBEAT_PING = 2, // 15 分鐘定時報平安心跳
+  LOITER_ALERT   = 3  // 人員停留在走廊不走，觸發紅綠黃變色循環
+};
 
-typedef enum : uint8_t {
-  STATE_STANDBY = 0, // 綠燈呼吸：正常待機
-  STATE_ALERT   = 1, // 紅燈呼吸：有人經過警告 15 秒
-  STATE_OFFLINE = 2  // 琥珀黃燈呼吸：超過 35 分鐘失聯 / 沒電警示
-} LightState;
+struct __attribute__((packed)) AuraPacket {
+  uint8_t  msgType;
+  uint32_t bootCount;
+};
 
-// ISR / Wi-Fi 回呼與主迴圈共享的緩衝區
-portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
-volatile bool     hasPendingPacket = false;
-volatile uint8_t  pendingType      = 0;
-volatile uint32_t pendingSeq       = 0;
+// 四種非阻塞式 PWM 燈效狀態機
+enum LedState : uint8_t {
+  STATE_STANDBY_GREEN = 0, // 綠燈柔和呼吸：正常待機
+  STATE_MOTION_RED    = 1, // 急促紅燈快閃：有人走進辦公室 (10 秒)
+  STATE_LOITER_CYCLE  = 2, // 紅->黃->綠->黃->紅 循環變色：有人停留走廊 (每次維持 7 秒)
+  STATE_OFFLINE_AMBER = 3  // 黃燈恆亮：超過 35 分鐘失聯／沒電警示
+};
 
-// 系統狀態追蹤變數
-LightState currentState       = STATE_STANDBY;
-uint32_t   lastValidPacketMs  = 0;
-uint32_t   alertStartMs       = 0;
-uint32_t   lastAlertTriggerMs = 0;
-bool       hasTriggeredAlert  = false;
-uint32_t   lastMotionSeq      = 0;
-uint32_t   lastMotionRxMs     = 0;
-bool       hasSeenMotionSeq   = false;
-uint32_t   lastMacPrintMs     = 0;
-uint8_t    macPrintCount      = 0;
+// 接收佇列（避免連發封包在回呼與主迴圈之間遺漏）
+constexpr uint8_t RX_QUEUE_SIZE = 8;
+portMUX_TYPE      rxMux         = portMUX_INITIALIZER_UNLOCKED;
+volatile AuraPacket rxQueue[RX_QUEUE_SIZE];
+volatile uint8_t    rxHead = 0;
+volatile uint8_t    rxTail = 0;
+
+// 狀態機追蹤變數
+LedState currentState        = STATE_STANDBY_GREEN;
+uint32_t lastValidPacketMs   = 0;
+uint32_t motionAlertStartMs  = 0;
+uint32_t loiterAnimStartMs   = 0;
+uint32_t loiterLastRefreshMs = 0;
+uint32_t lastMotionLogMs     = 0;
+uint32_t lastLoiterLogMs     = 0;
+uint32_t lastHeartbeatLogMs  = 0;
+uint32_t lastMacPrintMs      = 0;
+uint8_t  macPrintCount       = 0;
 
 String receiverMacStr = "";
 
-// ESP-NOW 接收回呼函式（Arduino-ESP32 3.x / 4.x API 簽章）
+// ESP-NOW 接收回呼函式（Arduino-ESP32 3.x / 4.x API）
 void onDataRecv(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, int data_len) {
   (void)esp_now_info;
   if (data == nullptr || data_len != sizeof(AuraPacket)) {
@@ -85,143 +87,208 @@ void onDataRecv(const esp_now_recv_info_t *esp_now_info, const uint8_t *data, in
 
   AuraPacket pkt;
   memcpy(&pkt, data, sizeof(AuraPacket));
-  if (pkt.magic != AURA_PACKET_MAGIC) {
-    return;
-  }
-  if (pkt.type != PKT_MOTION_ALERT && pkt.type != PKT_HEARTBEAT_PING) {
+  if (pkt.msgType != MOTION_ALERT &&
+      pkt.msgType != HEARTBEAT_PING &&
+      pkt.msgType != LOITER_ALERT) {
     return;
   }
 
   portENTER_CRITICAL(&rxMux);
-  pendingType      = pkt.type;
-  pendingSeq       = pkt.seq;
-  hasPendingPacket = true;
+  uint8_t nextHead = static_cast<uint8_t>((rxHead + 1U) % RX_QUEUE_SIZE);
+  if (nextHead != rxTail) {
+    rxQueue[rxHead].msgType   = pkt.msgType;
+    rxQueue[rxHead].bootCount = pkt.bootCount;
+    rxHead                    = nextHead;
+  }
   portEXIT_CRITICAL(&rxMux);
 }
 
-// 計算伽瑪校正後的平滑呼吸亮度（0 ~ 255）
-uint8_t computeBreathBrightness(uint32_t nowMs, uint32_t cycleMs, uint8_t minLevel, uint8_t maxLevel) {
+// 寫入共陰極紅綠雙色 LED 之 PWM 佔空比 (0 ~ 255)
+void setLedPwm(uint8_t redDuty, uint8_t greenDuty) {
+  ledcWrite(LED_RED_PIN, redDuty);
+  ledcWrite(LED_GREEN_PIN, greenDuty);
+}
+
+// 計算伽瑪校正後的平滑呼吸亮度（供綠燈待機慢呼吸使用）
+uint8_t computeBreathDuty(uint32_t nowMs, uint32_t cycleMs, uint8_t minDuty, uint8_t maxDuty) {
   float phase = static_cast<float>(nowMs % cycleMs) / static_cast<float>(cycleMs);
-  // 使用餘弦波產生平滑的 0.0 -> 1.0 -> 0.0 呼吸包絡線
   float wave  = 0.5f * (1.0f - cosf(2.0f * static_cast<float>(M_PI) * phase));
-  // 伽瑪校正（gamma = 2.2），讓 LED 低亮度漸變更柔和自然
   float gamma = powf(wave, 2.2f);
-  float val   = static_cast<float>(minLevel) + gamma * static_cast<float>(maxLevel - minLevel);
+  float val   = static_cast<float>(minDuty) + gamma * static_cast<float>(maxDuty - minDuty);
   if (val < 0.0f) val = 0.0f;
   if (val > 255.0f) val = 255.0f;
   return static_cast<uint8_t>(lroundf(val));
 }
 
-// 寫入紅綠雙色 LED PWM 佔空比
-void setLedColor(uint8_t redDuty, uint8_t greenDuty) {
-  ledcWrite(LED_RED_PIN, redDuty);
-  ledcWrite(LED_GREEN_PIN, greenDuty);
+// 線性插值輔助函式
+uint8_t lerpDuty(uint8_t startVal, uint8_t endVal, float t) {
+  float val = static_cast<float>(startVal) + (static_cast<float>(endVal) - static_cast<float>(startVal)) * t;
+  if (val < 0.0f) val = 0.0f;
+  if (val > 255.0f) val = 255.0f;
+  return static_cast<uint8_t>(lroundf(val));
 }
 
-// 依目前系統狀態更新非阻塞式 PWM 呼吸燈效
-void updateBreathingLed(uint32_t nowMs) {
-  switch (currentState) {
-    case STATE_STANDBY: {
-      // 綠燈柔和慢呼吸（GPIO 4）
-      uint8_t green = computeBreathBrightness(nowMs, STANDBY_CYCLE_MS, 4, 140);
-      setLedColor(0, green);
-      break;
-    }
+// 計算停留警示之「純紅 -> 琥珀黃 -> 純綠 -> 琥珀黃 -> 純紅」平滑循環混色（週期 1.5 秒）
+void computeLoiterColor(uint32_t elapsedMs, uint8_t &outRed, uint8_t &outGreen) {
+  // 將 1.5 秒週期均分為 4 段連續過渡：
+  //   第 0 段: 純紅 (255, 0)     -> 琥珀黃 (255, 180)
+  //   第 1 段: 琥珀黃 (255, 180) -> 純綠 (0, 255)
+  //   第 2 段: 純綠 (0, 255)     -> 琥珀黃 (255, 180)
+  //   第 3 段: 琥珀黃 (255, 180) -> 純紅 (255, 0)
+  float cyclePos = (static_cast<float>(elapsedMs % LOITER_COLOR_CYCLE_MS) /
+                    static_cast<float>(LOITER_COLOR_CYCLE_MS)) * 4.0f;
+  int   segment  = static_cast<int>(cyclePos);
+  float localT   = cyclePos - static_cast<float>(segment);
 
-    case STATE_ALERT: {
-      // 紅燈急促呼吸（GPIO 5）
-      uint8_t red = computeBreathBrightness(nowMs - alertStartMs, ALERT_CYCLE_MS, 10, 255);
-      setLedColor(red, 0);
+  switch (segment) {
+    case 0:
+      outRed   = lerpDuty(255, 255, localT);
+      outGreen = lerpDuty(0, 180, localT);
       break;
-    }
-
-    case STATE_OFFLINE: {
-      // 琥珀黃燈（GPIO 5 + GPIO 4 混光）：紅光為主搭配適度綠光呈溫暖琥珀黃
-      uint8_t level = computeBreathBrightness(nowMs, OFFLINE_CYCLE_MS, 8, 170);
-      uint8_t red   = level;
-      uint8_t green = static_cast<uint8_t>((static_cast<uint16_t>(level) * 55U) / 100U);
-      setLedColor(red, green);
+    case 1:
+      outRed   = lerpDuty(255, 0, localT);
+      outGreen = lerpDuty(180, 255, localT);
       break;
-    }
+    case 2:
+      outRed   = lerpDuty(0, 255, localT);
+      outGreen = lerpDuty(255, 180, localT);
+      break;
+    default:
+      outRed   = lerpDuty(255, 255, localT);
+      outGreen = lerpDuty(180, 0, localT);
+      break;
   }
 }
 
-// 處理已接收之合法 ESP-NOW 封包
+// 處理所有已接收之 ESP-NOW 封包並更新狀態機
 void processIncomingPackets(uint32_t nowMs) {
-  bool     gotPacket = false;
-  uint8_t  pktType   = 0;
-  uint32_t pktSeq    = 0;
+  while (true) {
+    bool       hasPkt = false;
+    AuraPacket pkt    = {0, 0};
 
-  portENTER_CRITICAL(&rxMux);
-  if (hasPendingPacket) {
-    gotPacket        = true;
-    pktType          = pendingType;
-    pktSeq           = pendingSeq;
-    hasPendingPacket = false;
-  }
-  portEXIT_CRITICAL(&rxMux);
-
-  if (!gotPacket) {
-    return;
-  }
-
-  // 收到任何合法封包即刷新最後連線時間，若處於失聯警示則自動恢復
-  lastValidPacketMs = nowMs;
-  if (currentState == STATE_OFFLINE) {
-    currentState = STATE_STANDBY;
-    Serial.println("[STATUS] 收到偵測端訊號，已從失聯狀態恢復正常待機。");
-  }
-
-  if (pktType == PKT_HEARTBEAT_PING) {
-    Serial.printf("[RX] 收到 HEARTBEAT_PING (seq=%lu)，連線正常。\n", static_cast<unsigned long>(pktSeq));
-    return;
-  }
-
-  if (pktType == PKT_MOTION_ALERT) {
-    // 過濾偵測端連發 3 次造成的同序號重複封包
-    if (hasSeenMotionSeq && pktSeq == lastMotionSeq && (nowMs - lastMotionRxMs) < DEDUP_WINDOW_MS) {
-      return;
+    portENTER_CRITICAL(&rxMux);
+    if (rxTail != rxHead) {
+      pkt.msgType   = rxQueue[rxTail].msgType;
+      pkt.bootCount = rxQueue[rxTail].bootCount;
+      rxTail        = static_cast<uint8_t>((rxTail + 1U) % RX_QUEUE_SIZE);
+      hasPkt        = true;
     }
-    hasSeenMotionSeq = true;
-    lastMotionSeq    = pktSeq;
-    lastMotionRxMs   = nowMs;
+    portEXIT_CRITICAL(&rxMux);
 
-#if ENABLE_EXIT_COOLDOWN
-    if (hasTriggeredAlert && (nowMs - lastAlertTriggerMs) < EXIT_COOLDOWN_MS) {
-      uint32_t remainSec = (EXIT_COOLDOWN_MS - (nowMs - lastAlertTriggerMs)) / 1000UL;
-      Serial.printf("[COOLDOWN] 收到 MOTION_ALERT (seq=%lu)，仍在 3 分鐘冷卻期（剩餘 %lu 秒），略過閃紅燈。\n",
-                    static_cast<unsigned long>(pktSeq), static_cast<unsigned long>(remainSec));
-      return;
+    if (!hasPkt) {
+      break;
     }
-#endif
 
-    // 觸發 15 秒紅燈呼吸警告
-    currentState       = STATE_ALERT;
-    alertStartMs       = nowMs;
-    lastAlertTriggerMs = nowMs;
-    hasTriggeredAlert  = true;
-    Serial.printf("[ALERT] 收到 MOTION_ALERT (seq=%lu)！觸發 15 秒紅燈警告。\n",
-                  static_cast<unsigned long>(pktSeq));
+    // 收到任何合法封包皆刷新最後連線時間
+    lastValidPacketMs = nowMs;
+
+    // 若原本處於 35 分鐘失聯黃燈恆亮，收到封包立刻解除失聯狀態
+    if (currentState == STATE_OFFLINE_AMBER) {
+      currentState = STATE_STANDBY_GREEN;
+      Serial.println("[STATUS] 重新收到偵測端封包，解除黃燈失聯警示，恢復正常待機。");
+    }
+
+    if (pkt.msgType == MOTION_ALERT) {
+      // 收到進入警報：立刻切換至急促紅燈快閃，並重設 10 秒倒數
+      currentState       = STATE_MOTION_RED;
+      motionAlertStartMs = nowMs;
+      if ((nowMs - lastMotionLogMs) >= 250UL || lastMotionLogMs == 0) {
+        lastMotionLogMs = nowMs;
+        Serial.printf("[ALERT] 收到 MOTION_ALERT (bootCount=%lu) -> 急促紅燈快閃 10 秒！\n",
+                      static_cast<unsigned long>(pkt.bootCount));
+      }
+    } else if (pkt.msgType == LOITER_ALERT) {
+      // 收到停留警報：立刻切換至紅->黃->綠連續變色循環，每次刷新 7 秒維持時間
+      if (currentState != STATE_LOITER_CYCLE) {
+        currentState      = STATE_LOITER_CYCLE;
+        loiterAnimStartMs = nowMs;
+      }
+      loiterLastRefreshMs = nowMs;
+      if ((nowMs - lastLoiterLogMs) >= 250UL || lastLoiterLogMs == 0) {
+        lastLoiterLogMs = nowMs;
+        Serial.printf("[LOITER] 收到 LOITER_ALERT (bootCount=%lu) -> 紅黃綠循環變色維持 7 秒！\n",
+                      static_cast<unsigned long>(pkt.bootCount));
+      }
+    } else if (pkt.msgType == HEARTBEAT_PING) {
+      if ((nowMs - lastHeartbeatLogMs) >= 250UL || lastHeartbeatLogMs == 0) {
+        lastHeartbeatLogMs = nowMs;
+        Serial.printf("[PING] 收到 HEARTBEAT_PING (bootCount=%lu)，連線與電池狀態正常。\n",
+                      static_cast<unsigned long>(pkt.bootCount));
+      }
+    }
+  }
+}
+
+// 非阻塞式檢查計時器到期與狀態自動轉換
+void updateStateTimeouts(uint32_t nowMs) {
+  if (currentState == STATE_MOTION_RED) {
+    if ((nowMs - motionAlertStartMs) >= MOTION_ALERT_DURATION_MS) {
+      currentState = STATE_STANDBY_GREEN;
+      Serial.println("[STATUS] 10 秒急促紅燈結束，自動恢復綠燈柔和呼吸。");
+    }
+  } else if (currentState == STATE_LOITER_CYCLE) {
+    if ((nowMs - loiterLastRefreshMs) >= LOITER_HOLD_DURATION_MS) {
+      currentState = STATE_STANDBY_GREEN;
+      Serial.println("[STATUS] 走廊停留人員已離開（7 秒未再收到停留封包），自動恢復綠燈柔和呼吸。");
+    }
+  }
+
+  // 待機狀態下若超過 35 分鐘未收到任何封包，自動切換為黃燈恆亮提醒換電池
+  if (currentState == STATE_STANDBY_GREEN &&
+      (nowMs - lastValidPacketMs) >= OFFLINE_TIMEOUT_MS) {
+    currentState = STATE_OFFLINE_AMBER;
+    Serial.println("[WARNING] 超過 35 分鐘未收到任何封包，切換至黃燈恆亮（偵測端沒電／失聯警示）！");
+  }
+}
+
+// 依目前狀態非阻塞式輸出對應 PWM 燈效
+void renderLedOutput(uint32_t nowMs) {
+  switch (currentState) {
+    case STATE_STANDBY_GREEN: {
+      // 1. 【綠燈柔和呼吸】正常待機（GPIO 4 慢速漸亮漸暗）
+      uint8_t greenDuty = computeBreathDuty(nowMs, STANDBY_BREATH_CYCLE_MS, 5, 160);
+      setLedPwm(0, greenDuty);
+      break;
+    }
+
+    case STATE_MOTION_RED: {
+      // 2. 【急促紅燈快閃】有人要來辦公室（GPIO 5 高頻率急促閃爍）
+      uint32_t elapsed = nowMs - motionAlertStartMs;
+      bool     flashOn = ((elapsed % MOTION_FLASH_PERIOD_MS) < (MOTION_FLASH_PERIOD_MS / 2UL));
+      setLedPwm(flashOn ? 255 : 0, 0);
+      break;
+    }
+
+    case STATE_LOITER_CYCLE: {
+      // 3. 【紅 -> 黃 -> 綠 連續變色循環】有人停在走廊不走（GPIO 5 與 GPIO 4 動態混色循環）
+      uint8_t redDuty   = 0;
+      uint8_t greenDuty = 0;
+      computeLoiterColor(nowMs - loiterAnimStartMs, redDuty, greenDuty);
+      setLedPwm(redDuty, greenDuty);
+      break;
+    }
+
+    case STATE_OFFLINE_AMBER: {
+      // 4. 【黃燈恆亮】偵測端沒電／失聯警示（固定比例混出琥珀黃光，恆亮不閃）
+      setLedPwm(OFFLINE_AMBER_RED_DUTY, OFFLINE_AMBER_GREEN_DUTY);
+      break;
+    }
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(1500); // 等待 USB CDC 序列埠就緒，確保開機資訊完整輸出
+  delay(1500); // 等待 USB CDC 序列埠就緒以確保開機 MAC 完整印出
 
-  // 初始化雙色 LED PWM 腳位
+  // 初始化雙色 LED PWM 通道
   ledcAttach(LED_RED_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
   ledcAttach(LED_GREEN_PIN, PWM_FREQ_HZ, PWM_RES_BITS);
-  setLedColor(0, 0);
+  setLedPwm(0, 0);
 
-  // 初始化 Wi-Fi Station 模式與降功耗設定
+  // 初始化 Wi-Fi Station 模式並固定通訊頻道
   WiFi.mode(WIFI_STA);
   WiFi.disconnect(false, true);
-
-  // 固定無線頻道並降低發射功率、啟用數據機省電模式以防止晶片過熱
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
   receiverMacStr = WiFi.macAddress();
   Serial.println();
@@ -231,27 +298,28 @@ void setup() {
   Serial.println(receiverMacStr);
   Serial.println("========================================");
 
-  // 初始化 ESP-NOW
+  // 啟動 ESP-NOW
   if (esp_now_init() != ESP_OK) {
-    Serial.println("[ERROR] ESP-NOW 初始化失敗，即將重啟...");
+    Serial.println("[ERROR] ESP-NOW 初始化失敗，2 秒後自動重啟...");
     delay(2000);
     ESP.restart();
   }
   esp_now_register_recv_cb(onDataRecv);
 
-  // 再次套用防過熱省電設定，確保 ESP-NOW 啟動後生效
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  // 啟動 ESP-NOW 後設定適中穿牆發射功率 (15 dBm) 並保留數據機省電防過熱設定
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
-  lastValidPacketMs = millis();
-  lastMacPrintMs    = millis();
-  currentState      = STATE_STANDBY;
+  uint32_t bootNowMs = millis();
+  lastValidPacketMs  = bootNowMs;
+  lastMacPrintMs     = bootNowMs;
+  currentState       = STATE_STANDBY_GREEN;
 }
 
 void loop() {
   uint32_t nowMs = millis();
 
-  // 若收到序列埠任意字元（例如 'm' 或換行），立即回覆 MAC Address
+  // 若序列埠收到任意輸入字元，立即回傳 Receiver MAC Address 方便配對查詢
   if (Serial.available() > 0) {
     while (Serial.available() > 0) {
       Serial.read();
@@ -260,7 +328,7 @@ void loop() {
     Serial.println(receiverMacStr);
   }
 
-  // 開機前 30 秒每隔 2 秒補印一次 MAC，確保本機序列埠監聽腳本穩定擷取
+  // 開機前 30 秒每 2 秒自動印出一次 MAC Address，確保自動燒錄配對流程穩定讀取
   if (macPrintCount < 15 && (nowMs - lastMacPrintMs) >= 2000UL) {
     lastMacPrintMs = nowMs;
     macPrintCount++;
@@ -268,21 +336,8 @@ void loop() {
     Serial.println(receiverMacStr);
   }
 
-  // 處理收到的 ESP-NOW 封包
+  // 非阻塞式處理封包、狀態計時與 PWM 燈效輸出
   processIncomingPackets(nowMs);
-
-  // 檢查 15 秒紅燈警告是否結束
-  if (currentState == STATE_ALERT && (nowMs - alertStartMs) >= ALERT_DURATION_MS) {
-    currentState = STATE_STANDBY;
-    Serial.println("[STATUS] 15 秒動態警告結束，恢復綠燈待機。");
-  }
-
-  // 檢查是否超過 35 分鐘未收到任何合法封包
-  if (currentState == STATE_STANDBY && (nowMs - lastValidPacketMs) >= OFFLINE_TIMEOUT_MS) {
-    currentState = STATE_OFFLINE;
-    Serial.println("[WARNING] 超過 35 分鐘未收到偵測端訊號，切換至琥珀黃燈失聯警示！");
-  }
-
-  // 非阻塞更新呼吸燈效
-  updateBreathingLed(nowMs);
+  updateStateTimeouts(nowMs);
+  renderLedOutput(nowMs);
 }
