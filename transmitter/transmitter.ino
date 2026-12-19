@@ -27,10 +27,11 @@ constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 900ULL;                     // 15
 constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
 constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 4000UL;                     // A -> C 進入判定最大時間差：4000 ms（放寬以捕捉慢步）
 constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 3500UL;                     // C 先觸發（外出）至少維持清醒監看：3.5 秒
-constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 6000UL;                     // 進入滿 6 秒（無縫銜接 6 秒紅燈）若仍偵測到動態即切換七彩輪轉
+constexpr uint32_t POST_ENTRY_IGNORE_MS      = 3500UL;                     // 進入後前 3.5 秒視為原本經過尾波，不列入停留判定
+constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 6000UL;                     // 進入滿 6 秒（無縫銜接 6 秒紅燈）若已偵測到離場後新動作即切換七彩輪轉
 constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 3000UL;                     // 停留期間每隔 3 秒補發一次 LOITER_ALERT
 constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
-constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 5000UL;                     // 連續 5 秒雙感測器皆 LOW 才視為離開並休眠（避開 AM312 2.5 秒硬體間隙）
+constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 5500UL;                     // 連續 5.5 秒雙感測器皆 LOW 才視為離開並休眠（安全涵蓋 AM312 2.5~3 秒重置間隙）
 constexpr uint8_t  ALERT_BURST_COUNT         = 3;                          // MOTION_ALERT 與 HEARTBEAT_PING 連發 3 次
 constexpr uint32_t BURST_INTERVAL_MS         = 30UL;                       // 連發間隔：30 ms
 constexpr uint32_t TX_WAIT_TIMEOUT_MS        = 80UL;                       // 單筆 ESP-NOW 發送回呼等待上限
@@ -144,11 +145,12 @@ void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
   uint32_t t_A              = 0; // 外側感測器 A 最新上升緣時間戳（0 代表尚未觸發或已重設）
   uint32_t t_C              = 0; // 內側感測器 C 最新上升緣時間戳
 
-  bool     entryConfirmed   = false;
-  bool     isLoitering      = false;
-  uint32_t entryConfirmedMs = 0;
-  uint32_t lastLoiterSentMs = 0;
-  uint32_t lastRisingEdgeMs = 0;
+  bool     entryConfirmed          = false;
+  bool     postEntryMotionDetected = false; // 進入 3.5 秒後是否偵測到「新的」停留動作（過濾正常離開尾波）
+  bool     isLoitering             = false;
+  uint32_t entryConfirmedMs        = 0;
+  uint32_t lastLoiterSentMs        = 0;
+  uint32_t lastRisingEdgeMs        = 0;
 
   while (true) {
     uint32_t nowMs = getNonZeroMillis();
@@ -180,10 +182,11 @@ void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
         sendAuraPackets(MOTION_ALERT, ALERT_BURST_COUNT);
 
         // 重設 t_A = 0 並啟動／刷新停留監測計時
-        t_A              = 0UL;
-        entryConfirmed   = true;
-        entryConfirmedMs = getNonZeroMillis();
-        sessionStartMs   = entryConfirmedMs; // 單次進入事件最長持續監測 60 秒起算點
+        t_A                     = 0UL;
+        entryConfirmed          = true;
+        postEntryMotionDetected = false;
+        entryConfirmedMs        = getNonZeroMillis();
+        sessionStartMs          = entryConfirmedMs; // 單次進入事件最長持續監測 60 秒起算點
 
         // 發送封包耗時約 100ms，更新當下腳位狀態與安靜計時起點
         nowMs        = entryConfirmedMs;
@@ -207,16 +210,28 @@ void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
       quietStartMs = nowMs;
     }
 
-    // 停留持續警示迴圈：確認進入滿 6 秒後（無縫銜接 6 秒紅燈），若感測器仍為 HIGH 或有新觸發，每 3 秒發送 LOITER_ALERT
+    // 過濾進入當下的第一波尾波：只有在進入超過 3.5 秒後出現「新的上升緣」，才認定人員真的還在走廊逗留
+    if (entryConfirmed && (nowMs - entryConfirmedMs) >= POST_ENTRY_IGNORE_MS) {
+      if (risingA || risingC) {
+        postEntryMotionDetected = true;
+      }
+    }
+
+    // 停留持續警示迴圈：確認進入滿 6 秒（無縫銜接 6 秒紅燈）且確實偵測到進入 3.5 秒後的新動作，才發送 LOITER_ALERT
     if (entryConfirmed) {
       uint32_t sinceEntryMs = nowMs - entryConfirmedMs;
       if (sinceEntryMs >= LOITER_TRIGGER_DELAY_MS) {
-        bool stillPresent = (currA == HIGH) || (currC == HIGH) ||
-                            (lastRisingEdgeMs > lastLoiterSentMs &&
-                             lastRisingEdgeMs >= (entryConfirmedMs + LOITER_TRIGGER_DELAY_MS));
+        bool stillPresent = false;
+        if (!isLoitering) {
+          // 首次進入彩燈：必須有進入 3.5 秒後的新動作（或滿 6 秒仍持續為 HIGH），徹底避免正常經過誤亮彩燈
+          stillPresent = postEntryMotionDetected || (currA == HIGH) || (currC == HIGH);
+        } else {
+          // 已在彩燈狀態：只要感測器仍為 HIGH 或有新動作，就持續每 3 秒續命
+          stillPresent = (currA == HIGH) || (currC == HIGH) || (lastRisingEdgeMs > lastLoiterSentMs);
+        }
         if (stillPresent && (!isLoitering || (nowMs - lastLoiterSentMs) >= LOITER_RESEND_INTERVAL_MS)) {
           isLoitering = true;
-          Serial.println("[LOITER] 人員停留在走廊超過 6 秒未離開，無縫發送 LOITER_ALERT！");
+          Serial.println("[LOITER] 確認人員於進入後持續停留在走廊，無縫發送 LOITER_ALERT！");
           // 連發 3 次（跨度 60ms）確保配合接收端射頻間歇省電視窗 100% 命中送達
           sendAuraPackets(LOITER_ALERT, ALERT_BURST_COUNT);
 
