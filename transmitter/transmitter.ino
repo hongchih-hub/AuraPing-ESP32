@@ -27,11 +27,10 @@ constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 900ULL;                     // 15
 constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
 constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 4000UL;                     // A -> C 進入判定最大時間差：4000 ms（放寬以捕捉慢步）
 constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 3500UL;                     // C 先觸發（外出）至少維持清醒監看：3.5 秒
-constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 7000UL;                     // 進入後超過 7 秒仍未離開才啟動停留彩燈（避開離開尾波）
+constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 6000UL;                     // 進入滿 6 秒（無縫銜接 6 秒紅燈）若仍偵測到動態即切換七彩輪轉
 constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 3000UL;                     // 停留期間每隔 3 秒補發一次 LOITER_ALERT
 constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
-constexpr uint32_t ENTRY_CLEAR_QUIET_MS      = 2500UL;                     // 進入後雙感測器連續 2.5 秒皆 LOW 視為已離開，清除停留狀態
-constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 3500UL;                     // 連續 3.5 秒雙感測器皆 LOW 且無新觸發即休眠（縮短冷卻）
+constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 5000UL;                     // 連續 5 秒雙感測器皆 LOW 才視為離開並休眠（避開 AM312 2.5 秒硬體間隙）
 constexpr uint8_t  ALERT_BURST_COUNT         = 3;                          // MOTION_ALERT 與 HEARTBEAT_PING 連發 3 次
 constexpr uint32_t BURST_INTERVAL_MS         = 30UL;                       // 連發間隔：30 ms
 constexpr uint32_t TX_WAIT_TIMEOUT_MS        = 80UL;                       // 單筆 ESP-NOW 發送回呼等待上限
@@ -208,15 +207,7 @@ void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
       quietStartMs = nowMs;
     }
 
-    // 若人員進入後雙感測器已連續安靜滿 2.5 秒，代表人已離開現場，立即清除停留判定避免後續誤亮彩燈
-    if (entryConfirmed && currA == LOW && currC == LOW && (nowMs - quietStartMs) >= ENTRY_CLEAR_QUIET_MS) {
-      entryConfirmed = false;
-      isLoitering    = false;
-      t_A            = 0UL;
-      Serial.println("[CLEAR] 雙感測器已靜止 2.5 秒，人員已離開，重置進入／停留狀態。");
-    }
-
-    // 停留持續警示迴圈：確認進入滿 7 秒後，若感測器仍為 HIGH 或有新觸發，每 3 秒發送 LOITER_ALERT
+    // 停留持續警示迴圈：確認進入滿 6 秒後（無縫銜接 6 秒紅燈），若感測器仍為 HIGH 或有新觸發，每 3 秒發送 LOITER_ALERT
     if (entryConfirmed) {
       uint32_t sinceEntryMs = nowMs - entryConfirmedMs;
       if (sinceEntryMs >= LOITER_TRIGGER_DELAY_MS) {
@@ -225,7 +216,7 @@ void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
                              lastRisingEdgeMs >= (entryConfirmedMs + LOITER_TRIGGER_DELAY_MS));
         if (stillPresent && (!isLoitering || (nowMs - lastLoiterSentMs) >= LOITER_RESEND_INTERVAL_MS)) {
           isLoitering = true;
-          Serial.println("[LOITER] 人員停留在走廊超過 7 秒未離開，發送 LOITER_ALERT！");
+          Serial.println("[LOITER] 人員停留在走廊超過 6 秒未離開，無縫發送 LOITER_ALERT！");
           // 連發 3 次（跨度 60ms）確保配合接收端射頻間歇省電視窗 100% 命中送達
           sendAuraPackets(LOITER_ALERT, ALERT_BURST_COUNT);
 
