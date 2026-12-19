@@ -2,6 +2,7 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
+#include <esp_timer.h>
 #include <driver/gpio.h>
 
 // ============================================================================
@@ -52,8 +53,9 @@ struct __attribute__((packed)) AuraPacket {
   uint32_t bootCount;
 };
 
-// 累計喚醒事件次數（Light Sleep 期間 RAM 完整保留）
-uint32_t bootCount = 0;
+// 累計喚醒事件次數與上次真正發送封包時間戳（Light Sleep 期間 RAM 與 esp_timer 皆持續保留）
+uint32_t bootCount        = 0;
+uint64_t lastPacketSentUs = 0ULL;
 
 volatile bool txCallbackDone = false;
 
@@ -115,21 +117,29 @@ void sendAuraPackets(MessageType msgType, uint8_t repeatCount) {
   esp_now_deinit();
   esp_wifi_stop();
   WiFi.mode(WIFI_OFF);
+
+  // 記錄上次真正送出封包的底層時間戳，避免外出或單側觸發把 3 分鐘心跳倒數歸零
+  lastPacketSentUs = static_cast<uint64_t>(esp_timer_get_time());
 }
 
-// 進入 Light Sleep 輕度休眠（<1ms 極速喚醒、約 0.8mA 零發熱，且 GPIO 4 假 GND 全程保持 LOW 不斷電）
-void enterCorridorLightSleep() {
+// 進入 Light Sleep 輕度休眠（僅睡剩餘心跳秒數，絕不因外出動作歸零 3 分鐘心跳）
+void enterCorridorLightSleep(uint64_t sleepDurationUs) {
+  if (sleepDurationUs < 1000000ULL) {
+    sleepDurationUs = 1000000ULL;
+  }
+
   // 確保 Wi-Fi 已關閉，且 GPIO 4 穩定輸出 LOW
   WiFi.mode(WIFI_OFF);
   digitalWrite(PIR_GND_PIN, LOW);
 
-  // 啟用雙感測器高電位輕度休眠喚醒 + 15 分鐘定時心跳喚醒
+  // 啟用雙感測器高電位輕度休眠喚醒 + 剩餘時間定時心跳喚醒
   gpio_wakeup_enable(static_cast<gpio_num_t>(SENSOR_A_PIN), GPIO_INTR_HIGH_LEVEL);
   gpio_wakeup_enable(static_cast<gpio_num_t>(SENSOR_C_PIN), GPIO_INTR_HIGH_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  esp_sleep_enable_timer_wakeup(HEARTBEAT_INTERVAL_US);
+  esp_sleep_enable_timer_wakeup(sleepDurationUs);
 
-  Serial.println("[SLEEP] 走廊已淨空，進入 Light Sleep 輕度休眠（GPIO 4 全程維持 LOW 不斷電）。");
+  Serial.printf("[SLEEP] 走廊已淨空，進入 Light Sleep（距下次心跳剩餘 %lu 秒）。\n",
+                static_cast<unsigned long>(sleepDurationUs / 1000000ULL));
   Serial.flush();
 
   esp_light_sleep_start();
@@ -293,8 +303,19 @@ void setup() {
 }
 
 void loop() {
-  // 進入 Light Sleep 等待感測器高電位喚醒或 15 分鐘定時喚醒
-  enterCorridorLightSleep();
+  // 計算距離上次真正送出封包經過的時間；若已滿 3 分鐘（例如期間多為外出或單側觸發），睡前強制補發心跳
+  uint64_t nowUs     = static_cast<uint64_t>(esp_timer_get_time());
+  uint64_t elapsedUs = (nowUs >= lastPacketSentUs) ? (nowUs - lastPacketSentUs) : HEARTBEAT_INTERVAL_US;
+  if (elapsedUs >= HEARTBEAT_INTERVAL_US) {
+    bootCount++;
+    Serial.printf("[HEARTBEAT] 距上次發送封包已滿 3 分鐘 (bootCount=%lu)，睡前強制補發 HEARTBEAT_PING。\n",
+                  static_cast<unsigned long>(bootCount));
+    sendAuraPackets(HEARTBEAT_PING, ALERT_BURST_COUNT);
+    elapsedUs = 0ULL;
+  }
+
+  // 進入 Light Sleep，只睡距離下次 3 分鐘心跳的剩餘時間
+  enterCorridorLightSleep(HEARTBEAT_INTERVAL_US - elapsedUs);
 
   // 喚醒後（<1ms）立刻判斷喚醒來源
   bootCount++;
@@ -308,7 +329,7 @@ void loop() {
     if (digitalRead(SENSOR_A_PIN) == HIGH || digitalRead(SENSOR_C_PIN) == HIGH) {
       runCorridorMonitorLoop();
     } else {
-      Serial.printf("[WAKE] 15 分鐘定時喚醒 (bootCount=%lu)，連發 3 次 HEARTBEAT_PING 報平安。\n",
+      Serial.printf("[WAKE] 3 分鐘定時喚醒 (bootCount=%lu)，連發 5 次 HEARTBEAT_PING 報平安。\n",
                     static_cast<unsigned long>(bootCount));
       sendAuraPackets(HEARTBEAT_PING, ALERT_BURST_COUNT);
     }
