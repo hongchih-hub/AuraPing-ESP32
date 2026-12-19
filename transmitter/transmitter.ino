@@ -2,12 +2,14 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
+#include <driver/gpio.h>
 
 // ============================================================================
 // AuraPing - 走廊偵測端 (Corridor Transmitter)
 // 開發板：ESP32-C3 SuperMini (3 節 AA 電池 4.5V 接 5V 與 GND，FQBN: esp32:esp32:esp32c3:CDCOnBoot=cdc)
 // 硬體接線（T 字型背靠背雙 AM312 方向判別，中間有不透光隔板，請勿更動腳位）：
-//   兩顆 AM312 電源共用：VCC -> 3V3、GND -> GND
+//   電池盒電源：正極 -> 5V、負極 -> 原生 GND（嚴禁接至軟體 GND）
+//   兩顆 AM312 電源共用：VCC -> 3V3、GND -> GPIO 4（軟體專用假 GND）
 //   外側感測器 A (朝走廊外側，抓來客)     OUT -> GPIO 2
 //   內側感測器 C (朝辦公室門口，抓離開停留) OUT -> GPIO 3
 // ============================================================================
@@ -15,6 +17,7 @@
 // 硬體腳位定義（請嚴格遵守，勿更改腳位）
 constexpr uint8_t SENSOR_A_PIN = 2; // 外側感測器 A（朝走廊外側）
 constexpr uint8_t SENSOR_C_PIN = 3; // 內側感測器 C（朝辦公室門口）
+constexpr uint8_t PIR_GND_PIN  = 4; // 兩顆 AM312 專用軟體 GND，嚴禁接電池負極
 
 // 接收端真實 MAC Address（由本機自動燒錄流程讀取接收端後自動寫入）
 uint8_t receiverMacAddress[] = {0xC8, 0xDA, 0x29, 0xBF, 0x78, 0xB0};
@@ -115,6 +118,9 @@ void sendAuraPackets(MessageType msgType, uint8_t repeatCount) {
 
 // 設定雙 GPIO (GPIO 2 與 GPIO 3) 高電位喚醒與 15 分鐘定時喚醒，並進入深度休眠
 void enterCorridorDeepSleep() {
+  // 深度休眠期間鎖定 GPIO 4 維持輸出 LOW，避免腳位浮接造成 AM312 斷電無法喚醒
+  gpio_hold_en(static_cast<gpio_num_t>(PIR_GND_PIN));
+  gpio_deep_sleep_hold_en();
   const uint64_t wakeupPinMask = (1ULL << SENSOR_A_PIN) | (1ULL << SENSOR_C_PIN);
   esp_sleep_enable_timer_wakeup(HEARTBEAT_INTERVAL_US);
   esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(wakeupPinMask, ESP_GPIO_WAKEUP_GPIO_HIGH);
@@ -242,6 +248,11 @@ void runCorridorMonitorLoop() {
 }
 
 void setup() {
+  // 兩顆 AM312 專用軟體 GND，嚴禁接電池負極（先設 OUTPUT LOW 再解除休眠鎖定，避免電位瞬斷）
+  pinMode(PIR_GND_PIN, OUTPUT);
+  digitalWrite(PIR_GND_PIN, LOW);
+  gpio_hold_dis(static_cast<gpio_num_t>(PIR_GND_PIN));
+
   Serial.begin(115200);
   pinMode(SENSOR_A_PIN, INPUT_PULLDOWN);
   pinMode(SENSOR_C_PIN, INPUT_PULLDOWN);
