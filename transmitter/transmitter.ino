@@ -23,16 +23,16 @@ constexpr uint8_t PIR_GND_PIN  = 4; // 兩顆 AM312 專用軟體 GND，嚴禁接
 uint8_t receiverMacAddress[] = {0xC8, 0xDA, 0x29, 0xBF, 0x78, 0xB0};
 
 // 輕度休眠與時間判別參數定義
-constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 900ULL;                     // 15 分鐘 (900 秒) 定時喚醒
+constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 180ULL;                     // 3 分鐘 (180 秒) 快心跳，接收端上電最多 3 分鐘自動連線變綠燈
 constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
-constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 4000UL;                     // A -> C 進入判定最大時間差：4000 ms
+constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 5000UL;                     // A -> C 進入判定最大時間差：5000 ms（高靈敏捕捉快慢步）
 constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 3500UL;                     // C 先觸發（外出）至少維持清醒監看：3.5 秒
 constexpr uint32_t POST_ENTRY_IGNORE_MS      = 3500UL;                     // 進入後前 3.5 秒視為原本經過尾波，不列入停留判定
 constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 6000UL;                     // 進入滿 6 秒（無縫銜接 6 秒紅燈）若仍有新動作即切彩燈
 constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 3000UL;                     // 停留期間每隔 3 秒補發一次 LOITER_ALERT
 constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
 constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 4500UL;                     // 連續 4.5 秒雙腳皆 LOW 即結案休眠（比接收端 5 秒變綠燈早 0.5 秒）
-constexpr uint8_t  ALERT_BURST_COUNT         = 3;                          // 每次事件連發 3 次確保送達
+constexpr uint8_t  ALERT_BURST_COUNT         = 5;                          // 每次事件連發 5 次（跨度 120ms，100% 穿透接收端 100ms 省電週期）
 constexpr uint32_t BURST_INTERVAL_MS         = 30UL;                       // 連發間隔：30 ms
 constexpr uint32_t TX_WAIT_TIMEOUT_MS        = 80UL;                       // 單筆 ESP-NOW 發送回呼等待上限
 constexpr uint32_t POLL_INTERVAL_MS          = 5UL;                        // 邊緣偵測取樣間隔
@@ -175,8 +175,8 @@ void runCorridorMonitorLoop() {
       lastRisingEdgeMs = nowMs;
       Serial.printf("[EDGE] 內側感測器 C (GPIO 3) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_C));
 
-      // 進入事件判定：外側 A 先觸發，4 秒內內側 C 再觸發（Light Sleep 喚醒 <1ms，順序極精準）
-      if (!isLoitering && t_A != 0UL && t_C > t_A && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
+      // 進入事件判定：外側 A 先觸發，5 秒內內側 C 再觸發（Light Sleep 喚醒 <1ms，並允許同時刻雙高補抓）
+      if (!isLoitering && t_A != 0UL && t_C >= t_A && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
         uint32_t dt = t_C - t_A;
         Serial.printf("[ENTRY] 偵測到進入方向 A -> C (dt=%lu ms)！連發 3 次 MOTION_ALERT\n",
                       static_cast<unsigned long>(dt));

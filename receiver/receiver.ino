@@ -25,7 +25,7 @@ constexpr uint8_t  PWM_RES_BITS = 8;
 // 時間常數定義（毫秒）— 與雙 AM312 transmitter.ino 完全對齊
 constexpr uint32_t MOTION_ALERT_DURATION_MS = 6UL * 1000UL;         // 有人進入：急促鮮紅快閃 6 秒
 constexpr uint32_t LOITER_HOLD_DURATION_MS  = 5UL * 1000UL;         // 走廊停留：每次收到維持七彩輪轉 5 秒（偵測端每 3 秒補發）
-constexpr uint32_t OFFLINE_TIMEOUT_MS       = 35UL * 60UL * 1000UL; // 失聯／沒電警示門檻：35 分鐘 (2,100,000 ms)
+constexpr uint32_t OFFLINE_TIMEOUT_MS       = 12UL * 60UL * 1000UL; // 失聯／沒電警示門檻：12 分鐘（搭配偵測端 3 分鐘快心跳）
 
 // 燈效週期參數（毫秒）
 constexpr uint32_t STANDBY_BREATH_CYCLE_MS  = 2600UL; // 待機鮮明翠綠呼吸週期：2.6 秒
@@ -235,11 +235,11 @@ void updateStateTimeouts(uint32_t nowMs) {
     }
   }
 
-  // 待機狀態下若超過 35 分鐘未收到任何封包，自動切換為琥珀橘黃恆亮提醒換電池
+  // 待機狀態下若超過 12 分鐘未收到任何封包，自動切換為琥珀橘黃恆亮提醒換電池
   if (currentState == STATE_STANDBY_GREEN &&
       (nowMs - lastValidPacketMs) >= OFFLINE_TIMEOUT_MS) {
     currentState = STATE_OFFLINE_AMBER;
-    Serial.println("[WARNING] 超過 35 分鐘未收到偵測端封包，切換為琥珀橘黃恆亮失聯警示！");
+    Serial.println("[WARNING] 超過 12 分鐘未收到偵測端封包，切換為琥珀橘黃恆亮失聯警示！");
   }
 }
 
