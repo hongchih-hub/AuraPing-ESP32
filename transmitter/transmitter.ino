@@ -10,13 +10,13 @@
 // 硬體接線（T 字型背靠背雙 AM312 方向判別，中間有不透光隔板，請勿更動腳位）：
 //   電池盒電源：正極 -> 5V、負極 -> 原生 GND（嚴禁接至軟體 GND）
 //   兩顆 AM312 電源共用：VCC -> 3V3、GND -> GPIO 4（軟體專用假 GND，Light Sleep 全程維持 LOW 不斷電）
-//   外側感測器 A (朝走廊外側，抓來客)     OUT -> GPIO 2
-//   內側感測器 C (朝辦公室門口，抓離開停留) OUT -> GPIO 3
+//   外側感測器 A (朝走廊外側，抓來客，改裝於左側對調)     OUT -> GPIO 3
+//   內側感測器 C (朝辦公室門口，抓離開停留，改裝於左側對調) OUT -> GPIO 2
 // ============================================================================
 
-// 硬體腳位定義（請嚴格遵守，勿更改腳位）
-constexpr uint8_t SENSOR_A_PIN = 2; // 外側感測器 A（朝走廊外側）
-constexpr uint8_t SENSOR_C_PIN = 3; // 內側感測器 C（朝辦公室門口）
+// 硬體腳位定義（僅對調左右感測器腳位，所有偵測與休眠邏輯完全不變）
+constexpr uint8_t SENSOR_A_PIN = 3; // 外側感測器 A（朝走廊外側，原 GPIO 2 對調為 GPIO 3）
+constexpr uint8_t SENSOR_C_PIN = 2; // 內側感測器 C（朝辦公室門口，原 GPIO 3 對調為 GPIO 2）
 constexpr uint8_t PIR_GND_PIN  = 4; // 兩顆 AM312 專用軟體 GND，嚴禁接電池負極
 
 // 接收端真實 MAC Address（由本機自動燒錄流程讀取接收端後自動寫入）
@@ -167,13 +167,13 @@ void runCorridorMonitorLoop() {
     if (risingA) {
       t_A              = nowMs;
       lastRisingEdgeMs = nowMs;
-      Serial.printf("[EDGE] 外側感測器 A (GPIO 2) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_A));
+      Serial.printf("[EDGE] 外側感測器 A (GPIO %u) 上升緣 @ %lu ms\n", SENSOR_A_PIN, static_cast<unsigned long>(t_A));
     }
 
     if (risingC) {
       t_C              = nowMs;
       lastRisingEdgeMs = nowMs;
-      Serial.printf("[EDGE] 內側感測器 C (GPIO 3) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_C));
+      Serial.printf("[EDGE] 內側感測器 C (GPIO %u) 上升緣 @ %lu ms\n", SENSOR_C_PIN, static_cast<unsigned long>(t_C));
 
       // 進入事件判定：外側 A 先觸發，5 秒內內側 C 再觸發（Light Sleep 喚醒 <1ms，並允許同時刻雙高補抓）
       if (!isLoitering && t_A != 0UL && t_C >= t_A && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
