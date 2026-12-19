@@ -25,10 +25,10 @@ uint8_t receiverMacAddress[] = {0xC8, 0xDA, 0x29, 0xBF, 0x78, 0xB0};
 // 輕度休眠與時間判別參數定義
 constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 180ULL;                     // 3 分鐘 (180 秒) 快心跳，接收端上電最多 3 分鐘自動連線變綠燈
 constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
-constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 5000UL;                     // A -> C 進入判定最大時間差：5000 ms（高靈敏捕捉快慢步）
+constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 2800UL;                     // A -> C 進入判定最大時間差：2800 ms（消除走回來誤配舊訊號）
 constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 3500UL;                     // C 先觸發（外出）至少維持清醒監看：3.5 秒
-constexpr uint32_t POST_ENTRY_IGNORE_MS      = 3500UL;                     // 進入後前 3.5 秒視為原本經過尾波，不列入停留判定
-constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 6000UL;                     // 進入滿 6 秒（無縫銜接 6 秒紅燈）若仍有新動作即切彩燈
+constexpr uint32_t POST_ENTRY_IGNORE_MS      = 2800UL;                     // 進入後前 2.8 秒視為原本經過尾波，其後新動作即列入停留判定
+constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 5500UL;                     // 進入滿 5.5 秒（提前無縫銜接 6 秒紅燈）若仍有新動作即切彩燈
 constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 3000UL;                     // 停留期間每隔 3 秒補發一次 LOITER_ALERT
 constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
 constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 4500UL;                     // 連續 4.5 秒雙腳皆 LOW 即結案休眠（比接收端 5 秒變綠燈早 0.5 秒）
