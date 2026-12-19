@@ -25,12 +25,13 @@ uint8_t receiverMacAddress[] = {0xC8, 0xDA, 0x29, 0xBF, 0x78, 0xB0};
 // 深度休眠與時間判別參數定義
 constexpr uint64_t HEARTBEAT_INTERVAL_SEC    = 900ULL;                     // 15 分鐘 (900 秒) 定時喚醒
 constexpr uint64_t HEARTBEAT_INTERVAL_US     = HEARTBEAT_INTERVAL_SEC * 1000000ULL;
-constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 2500UL;                     // A -> C 進入判定最大時間差：2500 ms
-constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 4000UL;                     // C 先觸發（外出）至少維持清醒監看：4 秒
-constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 5000UL;                     // 進入後超過 5 秒仍未離開即啟動停留警示
-constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 4000UL;                     // 停留期間每隔 4 秒補發一次 LOITER_ALERT
+constexpr uint32_t ENTRY_WINDOW_MAX_MS       = 4000UL;                     // A -> C 進入判定最大時間差：4000 ms（放寬以捕捉慢步）
+constexpr uint32_t OUTGOING_MIN_WATCH_MS     = 3500UL;                     // C 先觸發（外出）至少維持清醒監看：3.5 秒
+constexpr uint32_t LOITER_TRIGGER_DELAY_MS   = 7000UL;                     // 進入後超過 7 秒仍未離開才啟動停留彩燈（避開離開尾波）
+constexpr uint32_t LOITER_RESEND_INTERVAL_MS = 3000UL;                     // 停留期間每隔 3 秒補發一次 LOITER_ALERT
 constexpr uint32_t MAX_EVENT_MONITOR_MS      = 60000UL;                    // 單次事件最長持續監測上限：60 秒（防卡死）
-constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 6000UL;                     // 連續 6 秒雙感測器皆 LOW 且無新觸發才休眠
+constexpr uint32_t ENTRY_CLEAR_QUIET_MS      = 2500UL;                     // 進入後雙感測器連續 2.5 秒皆 LOW 視為已離開，清除停留狀態
+constexpr uint32_t QUIET_BEFORE_SLEEP_MS     = 3500UL;                     // 連續 3.5 秒雙感測器皆 LOW 且無新觸發即休眠（縮短冷卻）
 constexpr uint8_t  ALERT_BURST_COUNT         = 3;                          // MOTION_ALERT 與 HEARTBEAT_PING 連發 3 次
 constexpr uint32_t BURST_INTERVAL_MS         = 30UL;                       // 連發間隔：30 ms
 constexpr uint32_t TX_WAIT_TIMEOUT_MS        = 80UL;                       // 單筆 ESP-NOW 發送回呼等待上限
@@ -130,10 +131,13 @@ void enterCorridorDeepSleep() {
 }
 
 // GPIO 喚醒後執行之高頻進出方向判別與停留偵測狀態機
-void runCorridorMonitorLoop() {
+void runCorridorMonitorLoop(uint64_t wakeupPinStatus) {
   uint32_t sessionStartMs   = getNonZeroMillis();
   uint32_t quietStartMs     = sessionStartMs;
   uint32_t outgoingWatchMs  = 0;
+
+  // 記錄硬體喚醒來源是否為外側感測器 A，解決快步經過在喚醒 0.35 秒內雙腳同時為 HIGH 的漏接問題
+  bool     wokeByA          = (wakeupPinStatus & (1ULL << SENSOR_A_PIN)) != 0ULL;
 
   // 以 LOW 作為初始前態，確保喚醒當下已處於 HIGH 的感測器能被正確捕捉為第一個上升緣
   int      prevA            = LOW;
@@ -168,8 +172,9 @@ void runCorridorMonitorLoop() {
       lastRisingEdgeMs = nowMs;
       Serial.printf("[EDGE] 內側感測器 C (GPIO 3) 上升緣 @ %lu ms\n", static_cast<unsigned long>(t_C));
 
-      // 進入事件判定：檢查距離最近一次 A 上升緣的時間差 0 < dt <= 2500 ms
-      if (!isLoitering && t_A != 0UL && t_C > t_A && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
+      // 進入事件判定：檢查 A -> C 時間差（若由外側 A 喚醒且首輪雙腳同時 HIGH，亦視為有效快步進入）
+      bool validOrder = (t_C > t_A) || (wokeByA && t_C == t_A);
+      if (!isLoitering && t_A != 0UL && validOrder && (t_C - t_A) <= ENTRY_WINDOW_MAX_MS) {
         uint32_t dt = t_C - t_A;
         Serial.printf("[ENTRY] 偵測到進入方向 A -> C (dt=%lu ms)！連發 3 次 MOTION_ALERT\n",
                       static_cast<unsigned long>(dt));
@@ -189,18 +194,29 @@ void runCorridorMonitorLoop() {
         prevC        = currC;
         quietStartMs = nowMs;
       } else if (!entryConfirmed && t_A == 0UL) {
-        // 外出方向（GPIO 3 先觸發）：不發送警報，但維持清醒至少監看 4 秒以防緊跟在後的來客漏接
+        // 外出方向（GPIO 3 先觸發）：不發送警報，但維持清醒至少監看 3.5 秒以防緊跟在後的來客漏接
         outgoingWatchMs = nowMs;
         Serial.println("[EXIT] 內側 C 先觸發（外出方向），不發警報，維持清醒監看後續交錯來客...");
       }
     }
 
-    // 只要任一感測器為 HIGH 或剛出現新觸發，即重設「連續 6 秒安靜」計時器
+    // 首輪後清除喚醒旗標，後續皆以實際時間差判別
+    wokeByA = false;
+
+    // 只要任一感測器為 HIGH 或剛出現新觸發，即重設安靜計時器
     if (currA == HIGH || currC == HIGH || risingA || risingC) {
       quietStartMs = nowMs;
     }
 
-    // 停留持續警示迴圈：確認進入滿 5 秒後，若感測器仍維持 HIGH 或持續出現新上升緣，每 4 秒發送 LOITER_ALERT
+    // 若人員進入後雙感測器已連續安靜滿 2.5 秒，代表人已離開現場，立即清除停留判定避免後續誤亮彩燈
+    if (entryConfirmed && currA == LOW && currC == LOW && (nowMs - quietStartMs) >= ENTRY_CLEAR_QUIET_MS) {
+      entryConfirmed = false;
+      isLoitering    = false;
+      t_A            = 0UL;
+      Serial.println("[CLEAR] 雙感測器已靜止 2.5 秒，人員已離開，重置進入／停留狀態。");
+    }
+
+    // 停留持續警示迴圈：確認進入滿 7 秒後，若感測器仍為 HIGH 或有新觸發，每 3 秒發送 LOITER_ALERT
     if (entryConfirmed) {
       uint32_t sinceEntryMs = nowMs - entryConfirmedMs;
       if (sinceEntryMs >= LOITER_TRIGGER_DELAY_MS) {
@@ -209,7 +225,7 @@ void runCorridorMonitorLoop() {
                              lastRisingEdgeMs >= (entryConfirmedMs + LOITER_TRIGGER_DELAY_MS));
         if (stillPresent && (!isLoitering || (nowMs - lastLoiterSentMs) >= LOITER_RESEND_INTERVAL_MS)) {
           isLoitering = true;
-          Serial.println("[LOITER] 人員停留在走廊超過 5 秒未離開，發送 LOITER_ALERT！");
+          Serial.println("[LOITER] 人員停留在走廊超過 7 秒未離開，發送 LOITER_ALERT！");
           // 連發 3 次（跨度 60ms）確保配合接收端射頻間歇省電視窗 100% 命中送達
           sendAuraPackets(LOITER_ALERT, ALERT_BURST_COUNT);
 
@@ -261,14 +277,15 @@ void setup() {
   uint32_t wakeupCauses = esp_sleep_get_wakeup_causes();
 
   if ((wakeupCauses & (1UL << ESP_SLEEP_WAKEUP_GPIO)) != 0UL) {
-    // 外部感測器高電位喚醒：進入邊緣觸發方向判別與停留偵測狀態機
-    Serial.printf("[WAKE] GPIO 喚醒 (bootCount=%lu)，啟動雙感測器方向與停留判別...\n",
-                  static_cast<unsigned long>(bootCount));
-    runCorridorMonitorLoop();
+    // 外部感測器高電位喚醒：讀取硬體喚醒腳位狀態並進入方向判別與停留偵測狀態機
+    uint64_t wakeupPinStatus = esp_sleep_get_gpio_wakeup_status();
+    Serial.printf("[WAKE] GPIO 喚醒 (bootCount=%lu, mask=0x%llX)，啟動雙感測器方向與停留判別...\n",
+                  static_cast<unsigned long>(bootCount), static_cast<unsigned long long>(wakeupPinStatus));
+    runCorridorMonitorLoop(wakeupPinStatus);
   } else if ((wakeupCauses & (1UL << ESP_SLEEP_WAKEUP_TIMER)) != 0UL) {
     // 15 分鐘定時器喚醒：若當下剛好有人觸發感測器則轉入監測，否則連發 3 次心跳後立刻睡回
     if (digitalRead(SENSOR_A_PIN) == HIGH || digitalRead(SENSOR_C_PIN) == HIGH) {
-      runCorridorMonitorLoop();
+      runCorridorMonitorLoop(0ULL);
     } else {
       Serial.printf("[WAKE] 15 分鐘定時喚醒 (bootCount=%lu)，連發 3 次 HEARTBEAT_PING 報平安。\n",
                     static_cast<unsigned long>(bootCount));

@@ -23,8 +23,8 @@ constexpr uint32_t PWM_FREQ_HZ  = 5000;
 constexpr uint8_t  PWM_RES_BITS = 8;
 
 // 時間常數定義（毫秒）— 與雙 AM312 transmitter.ino 完全對齊
-constexpr uint32_t MOTION_ALERT_DURATION_MS = 10UL * 1000UL;        // 有人進入：急促鮮紅快閃 10 秒
-constexpr uint32_t LOITER_HOLD_DURATION_MS  = 7UL * 1000UL;         // 走廊停留：每次收到維持七彩輪轉 7 秒（偵測端每 4 秒補發）
+constexpr uint32_t MOTION_ALERT_DURATION_MS = 6UL * 1000UL;         // 有人進入：急促鮮紅快閃 6 秒
+constexpr uint32_t LOITER_HOLD_DURATION_MS  = 5UL * 1000UL;         // 走廊停留：每次收到維持七彩輪轉 5 秒（偵測端每 3 秒補發）
 constexpr uint32_t OFFLINE_TIMEOUT_MS       = 35UL * 60UL * 1000UL; // 失聯／沒電警示門檻：35 分鐘 (2,100,000 ms)
 
 // 燈效週期參數（毫秒）
@@ -196,11 +196,11 @@ void processIncomingPackets(uint32_t nowMs) {
       motionAlertStartMs = nowMs;
       if ((nowMs - lastMotionLogMs) >= 250UL || lastMotionLogMs == 0) {
         lastMotionLogMs = nowMs;
-        Serial.printf("[ALERT] 收到 MOTION_ALERT (bootCount=%lu) -> 滿亮度急促鮮紅快閃 10 秒！\n",
+        Serial.printf("[ALERT] 收到 MOTION_ALERT (bootCount=%lu) -> 滿亮度急促鮮紅快閃 6 秒！\n",
                       static_cast<unsigned long>(pkt.bootCount));
       }
     } else if (pkt.msgType == LOITER_ALERT) {
-      // 收到走廊停留警報：立刻切換至 360° 全彩七彩霓虹輪轉，每次刷新 7 秒維持時間
+      // 收到走廊停留警報：立刻切換至 360° 全彩七彩霓虹輪轉，每次刷新 5 秒維持時間
       if (currentState != STATE_LOITER_CYCLE) {
         currentState      = STATE_LOITER_CYCLE;
         loiterAnimStartMs = nowMs;
@@ -208,7 +208,7 @@ void processIncomingPackets(uint32_t nowMs) {
       loiterLastRefreshMs = nowMs;
       if ((nowMs - lastLoiterLogMs) >= 250UL || lastLoiterLogMs == 0) {
         lastLoiterLogMs = nowMs;
-        Serial.printf("[LOITER] 收到 LOITER_ALERT (bootCount=%lu) -> 360° 全彩七彩輪轉維持 7 秒！\n",
+        Serial.printf("[LOITER] 收到 LOITER_ALERT (bootCount=%lu) -> 360° 全彩七彩輪轉維持 5 秒！\n",
                       static_cast<unsigned long>(pkt.bootCount));
       }
     } else if (pkt.msgType == HEARTBEAT_PING) {
@@ -226,12 +226,12 @@ void updateStateTimeouts(uint32_t nowMs) {
   if (currentState == STATE_MOTION_RED) {
     if ((nowMs - motionAlertStartMs) >= MOTION_ALERT_DURATION_MS) {
       currentState = STATE_STANDBY_GREEN;
-      Serial.println("[STATUS] 10 秒急促紅燈結束，自動恢復翠綠呼吸待機。");
+      Serial.println("[STATUS] 6 秒急促紅燈結束，自動恢復翠綠呼吸待機。");
     }
   } else if (currentState == STATE_LOITER_CYCLE) {
     if ((nowMs - loiterLastRefreshMs) >= LOITER_HOLD_DURATION_MS) {
       currentState = STATE_STANDBY_GREEN;
-      Serial.println("[STATUS] 走廊停留人員已離開（7 秒未再收到停留封包），自動恢復翠綠呼吸待機。");
+      Serial.println("[STATUS] 走廊停留人員已離開（5 秒未再收到停留封包），自動恢復翠綠呼吸待機。");
     }
   }
 
